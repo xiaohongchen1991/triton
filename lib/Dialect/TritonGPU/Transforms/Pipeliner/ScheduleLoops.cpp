@@ -32,6 +32,18 @@ template <typename... OpTypes> static bool containsAny(scf::ForOp forOp) {
   return result.wasInterrupted();
 }
 
+// 3.8 has no dedicated GDC ops: `gdc_wait()` is emitted as an elementwise
+// inline asm (see third_party/nvidia/language/cuda/gdc.py), so a GDC wait is
+// recognized by its assembly string.
+static bool containsGdcWait(scf::ForOp forOp) {
+  WalkResult result = forOp.walk([&](tt::ElementwiseInlineAsmOp asmOp) {
+    if (asmOp.getAsmString().contains("griddepcontrol.wait"))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
 // Return true if the preconditions for pipelining the loop are met.
 bool isSafeToPipeline(scf::ForOp forOp) {
   // Skip loop with distance > 1.
@@ -40,8 +52,13 @@ bool isSafeToPipeline(scf::ForOp forOp) {
   // Don't pipeline outer loops.
   if (isOuterLoop(forOp))
     return false;
-  // Skip loops with barriers, asserts or prints
+  // Skip loops with barriers, asserts or prints, and loops with a GDC wait:
+  // pipelining can move a dependent load into the prologue before the wait,
+  // letting a PDL consumer read unfinished producer output (triton PR #11906).
+  // Loops with a wait before them can still be pipelined.
   if (containsAny<ttg::BarrierOp, tt::AssertOp, tt::PrintOp>(forOp))
+    return false;
+  if (containsGdcWait(forOp))
     return false;
 
   return true;
